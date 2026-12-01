@@ -93,10 +93,16 @@ May be repeated.
 .BI \-\-allow\-root " path"
 Add
 .I path
-to the filesystem sandbox.
-Every path given to an
-.B fs.*
-method is anchored under
+to the allowed roots.
+Every path a request names \(em for
+.BR fs.* ,
+the repository of a
+.B git.*
+method, the workspace or file of an
+.B lsp.*
+or
+.B index.*
+method, a watch \(em is anchored under
 .B $HOME
 if relative, resolved through symlinks with
 .BR realpath (3),
@@ -182,6 +188,21 @@ reasoning are in
 .BR scrutiny-agent.conf (5).
 Repeatable.
 .TP
+.B \-\-git\-exec\-editor
+Let a
+.B git.exec
+or
+.B git.spawn
+request set
+.BR GIT_EDITOR ,
+.B GIT_SEQUENCE_EDITOR
+and
+.BR EDITOR .
+git runs whatever those name, so this grants command execution to the
+client.
+Implied by
+.BR "\-\-git\-exec\-preset magit" .
+.TP
 .BI \-\-log " path"
 Append a log to
 .IR path .
@@ -191,9 +212,8 @@ When the file reaches 8 MiB it is renamed to
 (a single backup) and a fresh file is started.
 A relative
 .I path
-is used as given, relative to the agent's working directory; a client
-that writes a configuration file normally names an absolute path or
-one inside its install directory.
+is anchored under
+.BR $HOME .
 Credential values are redacted from the log at every level, because
 .B logs.tail
 streams the log back to the client.
@@ -212,9 +232,7 @@ is given is
 .BR info .
 An unrecognised
 .I level
-is treated as
-.BR off ,
-which disables logging entirely.
+is reported on standard error and ignored.
 At
 .B trace
 request parameters are logged in full (except credentials); below it
@@ -1028,7 +1046,48 @@ The variable is not a setting.
 Setting it by hand does not enable anything in the serving agent, and
 an askpass invocation whose socket is missing or refuses the
 connection simply exits 1.
+.SH PREPARING A WORKSPACE
+.B scrutiny\-agent \-\-prepare\-workspace
+.RI [ dir ]
+.RB [ \-\-language
+.IR name ]
+.RB [ \-\-json ]
+.PP
+Run, from a shell on the host, the preparation a language query
+performs before it starts a server: find or generate the compile
+database for C and C++ (which may run
+.BR cmake (1)),
+locate the Xcode index for Swift.
+No server is started and no protocol is spoken; what was found, and
+the notes a client would show, are printed and the command exits.
+.I dir
+defaults to the current directory.
+.I name
+is one of
+.BR rust ,
+.BR python ,
+.BR javascript ,
+.BR typescript ,
+.BR go ,
+.BR cpp ,
+.BR c ,
+.BR swift ;
+without
+.B \-\-language
+C/C++ and Swift are prepared.
+Exit status is 0 when preparation ran, 1 when
+.I dir
+is not a directory, 2 for a bad argument.
+The allowed roots do not apply to this command.
 .SH ENVIRONMENT
+.TP
+.B GITREVIEWCORE_LOG
+A file to receive the debug log of the language-server client inside
+the agent (server start-up, requests, warm-up retries).
+It includes the first few hundred bytes of language-server messages,
+which can contain source text.
+Unset, that component reports only warnings and errors, on standard
+error.
 .TP
 .B HOME
 Anchors relative sandbox roots, config paths, cache and install

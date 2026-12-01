@@ -98,11 +98,17 @@ agent, so neither can gain a setting the other lacks.
 .BI allow\-root " = path"
 Add
 .I path
-to the filesystem sandbox.
-Every path an
-.B fs.*
-request names must, after symlink resolution, lie inside one of the
-allowed roots; anything else is refused with
+to the allowed roots.
+Every path a request names \(em a file or directory for
+.BR fs.* ,
+the repository of a
+.B git.*
+method, the workspace or file of an
+.B lsp.*
+or
+.B index.*
+method, a watch \(em must, after symlink resolution, lie inside one of
+the allowed roots; anything else is refused with
 .B PERMISSION_DENIED
 before the kernel is touched.
 A relative
@@ -195,10 +201,10 @@ Without this key nothing is logged.
 At 8 MiB the file is renamed to
 .IB path .1
 and a new one started; one backup is kept.
+A relative
 .I path
-is used as given (a relative path is relative to the agent's working
-directory, which a transport does not guarantee), so name an absolute
-path or one the client resolves.
+is anchored under
+.BR $HOME .
 Credential values never appear in the log, at any level, because the
 .B logs.tail
 method streams the log back to the client.
@@ -211,14 +217,28 @@ Defaults to
 when
 .B log
 is set.
-An unrecognised value is treated as
-.BR off ,
-which disables logging entirely; check the agent's startup line on
-standard error if a log stays empty.
+An unrecognised value is reported on standard error and ignored, leaving
+the level already in effect.
 At
 .B trace
 request parameters are logged in full except credentials; below it
 content-bearing parameters are redacted.
+.TP
+.BR git\-exec\-editor " [= " true " | " false ]
+Let a
+.B git.exec
+or
+.B git.spawn
+request set
+.BR GIT_EDITOR ,
+.B GIT_SEQUENCE_EDITOR
+and
+.BR EDITOR .
+git runs whatever those name, so this grants command execution to the
+client.
+Implied by the
+.B magit
+preset, which needs it for commits and interactive rebases.
 .TP
 .BI config " = path"
 Read another file in this format at this point.
@@ -233,21 +253,22 @@ There is no cycle detection; do not include a file from itself.
 Subcommands that only inspect a repository:
 .PP
 .RS
-blame, branch, cat-file, check-ignore, check-ref-format, count-objects,
-describe, diff, diff-files, diff-index, diff-tree, for-each-ref, grep,
-log, ls-files, ls-remote, ls-tree, merge-base, name-rev, rev-list,
-rev-parse, shortlog, show, show-ref, status, symbolic-ref, tag, var,
-version, whatchanged.
+blame, cat-file, check-attr, check-ignore, check-ref-format,
+count-objects, describe, diff, diff-files, diff-index, diff-tree,
+for-each-ref, grep, log, ls-files, ls-remote, ls-tree, merge-base,
+name-rev, patch-id, rev-list, rev-parse, shortlog, show, show-ref,
+status, var, verify-commit, verify-tag, version, whatchanged.
 .RE
 .IP
-Note that
-.B branch
+In addition, the
+.I reading forms
+of four subcommands that can also write:
+.BR "config" " (" \-\-get ", " \-\-list " and the like),"
+.BR branch " and " tag " (listing),"
 and
-.B tag
-are included: they list by default, but with arguments they create
-and delete refs.
-An operator who needs strictly read-only behaviour should list
-subcommands individually.
+.BR symbolic\-ref " (one name)."
+A request that would create, delete or change something through them
+is refused.
 .TP
 .B magit
 Everything in
@@ -255,12 +276,17 @@ Everything in
 plus the working operations magit needs:
 .PP
 .RS
-add, am, apply, bisect, checkout, cherry, cherry-pick, clean, commit,
-fetch, format-patch, merge, mv, notes, pull, push, range-diff, rebase,
-reflog, remote, reset, restore, revert, rm, stash, submodule, switch,
-update-index, worktree.
+add, am, apply, bisect, branch, bundle, checkout, checkout-index,
+cherry, cherry-pick, clean, commit, commit-tree, config, fetch,
+format-patch, hash-object, init, interpret-trailers, merge, merge-tree,
+mktree, mv, notes, pull, push, range-diff, read-tree, rebase, reflog,
+remote, request-pull, rerere, reset, restore, revert, rm,
+sparse-checkout, stash, stripspace, submodule, subtree, switch,
+symbolic-ref, tag, update-index, update-ref, worktree, write-tree.
 .RE
 .IP
+It also turns on
+.BR git\-exec\-editor .
 This is a broad grant, close to
 .B git
 itself, and is documented as such.

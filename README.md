@@ -67,7 +67,11 @@ core/       GitReviewCore: shared C++ core (git bridge, LSP client,
             indexer, caches, fs, HEAD watcher) with a C API — also
             linked in-process by the Scrutiny Mac app
 gitmanip/   modern C++23 wrapper over libgit2
-docs/       protocol.md — the normative wire API
+docs/       user-manual.md — configuring the agent: safety, git,
+            and each language server
+            developer-guide.md — architecture, execution model, git
+            and libgit2, adding or improving a language server
+            protocol.md — the normative wire API
 man/        scrutiny-agent(1) and scrutiny-agent.conf(5); read with
             `man ./man/scrutiny-agent.1` (`man -l` on Linux)
 tests/      conformance/ — wire-protocol conformance suite
