@@ -24,6 +24,10 @@ struct Process::Impl {
     bp::ipstream stderrStream;
     std::unique_ptr<std::thread> readThread;
     std::atomic<bool> running{false};
+    // Set by the read loop when the child is gone although nobody asked
+    // it to stop. Read from other threads instead of asking the child
+    // object, which only the read loop may poll.
+    std::atomic<bool> exited{false};
     OutputCallback outputCallback;
 
     void readLoop() {
@@ -73,6 +77,7 @@ struct Process::Impl {
 
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
+        if (running) exited = true;
         spdlog::debug("[Process] Read loop exiting");
     }
 };
@@ -157,7 +162,7 @@ void Process::stop() {
 }
 
 bool Process::isRunning() const {
-    return impl_->running && impl_->child.running();
+    return impl_->running && !impl_->exited;
 }
 
 void Process::setOutputCallback(OutputCallback callback) {
@@ -165,7 +170,7 @@ void Process::setOutputCallback(OutputCallback callback) {
 }
 
 bool Process::write(const std::string& data) {
-    if (!impl_->running) return false;
+    if (!impl_->running || impl_->exited) return false;
 
     try {
         impl_->stdinStream.write(data.data(), data.size());

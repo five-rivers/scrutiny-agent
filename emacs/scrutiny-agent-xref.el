@@ -81,7 +81,13 @@ another xref backend answer."
                        (scrutiny-agent-xref--host buffer-file-name))
                   scrutiny-agent-ui-host)))
     (when (and language file host)
-      (list host (file-name-directory file) language file
+      ;; Only a connection that already exists: this runs from
+      ;; `xref-backend-functions' in every buffer, and deciding whether
+      ;; the backend applies must never open a session.
+      (list host
+            (scrutiny-agent-ui--workspace-for (scrutiny-agent-connection host)
+                                              file)
+            language file
             (buffer-substring-no-properties (point-min) (point-max))))))
 
 (defun scrutiny-agent-xref--host (path)

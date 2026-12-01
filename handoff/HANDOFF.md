@@ -379,12 +379,14 @@ Tallies for this round (macOS): see the end of this file.
    `git.spawn` tunnel is most of the mechanism; a general `proc.spawn`
    is a real widening of the agent's surface and needs the owner's
    say-so and an allowlist design.
-8. Smaller agent items from an independent review, not yet done:
-   `runProc` (behind `git.exec`) has no timeout, so a hook that leaves
-   a daemon holding stdout blocks a worker forever; `ls-remote`/`fetch`
-   accept a local path outside the roots as the remote; the fs barrier
-   times out silently after 500 ms; `DirWatcher` calls `emit` with its
-   mutex held (safe only while the writer never blocks).
+8. Smaller agent items from an independent review. Done on 2026-12-01
+   (tests in `tests/test_hardening.py`): a hook that leaves a daemon
+   holding stdout no longer blocks `git.exec` (`runProc` watches the
+   child, not just its pipes, and is cancellable); `ls-remote`/`fetch`
+   refuse a local path outside the roots as the remote. Still open:
+   `runProc` has no timeout of its own; the fs barrier times out
+   silently after 500 ms; `DirWatcher` calls `emit` with its mutex held
+   (safe only while the writer never blocks).
 9. The `git.exec` policy is still a deny-list for most subcommands. A
    per-subcommand option allowlist for the read-only preset would be
    the principled version; `isReadOnlyInvocation` already does this

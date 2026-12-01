@@ -254,6 +254,13 @@ bool grc_lsp_client_is_ready(GRCLSPClient* client);
 // Caller frees with grc_free_string. Empty object before start().
 char* grc_lsp_client_workspace_info_json(GRCLSPClient* client);
 
+// Prepare `workspace_path` for `language`'s server WITHOUT starting the
+// server: find or generate the compile database, locate an index store,
+// and so on -- exactly what starting a client does first. Returns the
+// same JSON object as grc_lsp_client_workspace_info_json. May run cmake
+// (bounded). Caller frees with grc_free_string.
+char* grc_prepare_workspace_json(const char* workspace_path, GRCLanguage language);
+
 // ============================================================================
 // Document Management
 // ============================================================================
@@ -454,6 +461,17 @@ const char* grc_language_id(GRCLanguage language);
 // Returns NULL if no server is configured
 // Caller must free the returned string with grc_free_string
 char* grc_language_server_path(GRCLanguage language);
+
+// The arguments that server is started with before anything
+// project-specific is added, as a JSON array of strings ("[]" when
+// there are none or no server is configured).
+// Caller must free the returned string with grc_free_string
+char* grc_language_server_args_json(GRCLanguage language);
+
+// The LSP languageId for a particular file of `language`: as
+// grc_language_id, except where one server distinguishes dialects by
+// id (.tsx -> "typescriptreact", .jsx -> "javascriptreact").
+const char* grc_language_id_for_file(GRCLanguage language, const char* file_path);
 
 // Get symbol kind name
 const char* grc_symbol_kind_name(GRCSymbolKind kind);

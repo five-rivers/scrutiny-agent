@@ -706,6 +706,67 @@ never stored on the remote."
                             (c-mode . 7) (c-ts-mode . 7)
                             (swift-mode . 8))))))
 
+;; Which directory is "the workspace" decides whether a language server
+;; can answer at all: its compile database, Cargo.toml or pyproject is
+;; found from there, and the agent keeps one server per workspace.  The
+;; file's own directory is almost never it -- every directory would get
+;; a server of its own, each one blind to the rest of the project.
+
+(defvar-local scrutiny-agent-ui--workspace nil
+  "(FILE . DIRECTORY): the workspace found for this buffer's FILE.
+Remembered so the question is asked of the host once per buffer.")
+
+(defcustom scrutiny-agent-ui-workspace-markers '(".git")
+  "Names whose presence in a directory marks it as a workspace root.
+The nearest ancestor of a file holding one of these is the directory
+language queries are run in."
+  :type '(repeat string)
+  :group 'scrutiny-agent)
+
+(defun scrutiny-agent-ui--ancestors (directory)
+  "DIRECTORY and each of its parents, nearest first, without the root."
+  (let ((dir (directory-file-name directory)) all)
+    (while (and (not (string-empty-p dir)) (not (equal dir "/")))
+      (push (file-name-as-directory dir) all)
+      (setq dir (directory-file-name (file-name-directory dir))))
+    (nreverse all)))
+
+(defun scrutiny-agent-ui--workspace-for (conn file)
+  "The workspace directory for FILE, a path on CONN's host.
+The nearest ancestor holding one of `scrutiny-agent-ui-workspace-markers',
+or FILE's own directory when there is none.  Costs one `fs.statBatch'
+the first time it is asked in a buffer and nothing after.  With CONN
+nil (not connected) the answer is FILE's directory and is not kept,
+so the question is put again once there is a connection."
+  (if (equal (car scrutiny-agent-ui--workspace) file)
+      (cdr scrutiny-agent-ui--workspace)
+    (let* ((fallback (file-name-directory file))
+           (dirs (scrutiny-agent-ui--ancestors fallback))
+           (probes (cl-loop for dir in dirs append
+                            (mapcar (lambda (m) (cons dir (concat dir m)))
+                                    scrutiny-agent-ui-workspace-markers)))
+           (found
+            (and conn probes
+                 (condition-case nil
+                     (let ((stats (scrutiny-agent-ops--list
+                                   (plist-get
+                                    (scrutiny-agent-request
+                                     conn "fs.statBatch"
+                                     (list :paths
+                                           (vconcat (mapcar #'cdr probes)))
+                                     30)
+                                    :stats))))
+                       (or (cl-loop for probe in probes
+                                    for stat in stats
+                                    when (scrutiny-agent-ops-bool
+                                          (plist-get stat :exists))
+                                    return (car probe))
+                           fallback))
+                   (error nil)))))
+      (when found
+        (setq scrutiny-agent-ui--workspace (cons file found)))
+      (or found fallback))))
+
 (defun scrutiny-agent-ui--lsp-context ()
   "Gather (CONN WORKSPACE LANGUAGE FILE CONTENT LINE CHARACTER) at point.
 Uses the buffer's own text, so unsaved edits are what the remote
@@ -716,13 +777,14 @@ server sees -- matching how an LSP client behaves locally."
         (file (or (and buffer-file-name (file-local-name buffer-file-name))
                   scrutiny-agent-ui--path
                   (user-error "This buffer has no remote file path"))))
-    (list (scrutiny-agent-ui-connection (scrutiny-agent-ui-host))
-          (file-name-directory file)
-          language
-          file
-          (buffer-substring-no-properties (point-min) (point-max))
-          (1- (line-number-at-pos))
-          (current-column))))
+    (let ((conn (scrutiny-agent-ui-connection (scrutiny-agent-ui-host))))
+      (list conn
+            (scrutiny-agent-ui--workspace-for conn file)
+            language
+            file
+            (buffer-substring-no-properties (point-min) (point-max))
+            (1- (line-number-at-pos))
+            (current-column)))))
 
 ;; The LSP query surface is deliberately NOT a set of bespoke commands.
 ;; `scrutiny-agent-xref.el' registers the agent as an xref backend, an

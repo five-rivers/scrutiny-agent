@@ -221,8 +221,7 @@ def test_shutdown_with_a_live_indexer(agent_factory, available_languages,
     """A created indexer must not block agent shutdown."""
     if 2 not in available_languages:
         pytest.skip("pylsp is not installed")
-    instance = agent_factory(["--allow-root", "/tmp",
-                              "--allow-root", os.path.expanduser("~")])
+    instance = agent_factory(["--allow-root", python_workspace.path])
     instance.call("index.create",
                   {"workspacePath": python_workspace.path, "language": 2,
                    "cacheDBPath": cache_db_path(tmp_path)}, timeout=120)

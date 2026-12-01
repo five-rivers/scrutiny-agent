@@ -4,6 +4,7 @@ This is the contract the Scrutiny bootstrap and the Emacs client rely
 on before a single frame is exchanged: `--version` output shape, exit
 codes, and the fact that the process is a well-behaved stdio filter.
 """
+import json
 import os
 import subprocess
 
@@ -109,3 +110,57 @@ def test_allow_root_accepts_repeats(agent_factory, tmp_path):
                          {"path": str(first / "a.txt")})["content"] == "a\n"
     assert instance.call("fs.readFile",
                          {"path": str(second / "b.txt")})["content"] == "b\n"
+
+
+# ---------------------------------------------------------------------
+# --prepare-workspace: workspace preparation as a command
+# ---------------------------------------------------------------------
+def _prepare(agent_binary, *args, cwd=None):
+    return subprocess.run([agent_binary, "--prepare-workspace", *args],
+                          stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE, timeout=180, cwd=cwd)
+
+
+def test_prepare_workspace_finds_a_compile_database(agent_binary, tmp_path):
+    """It reports what a language query would find, and exits."""
+    (tmp_path / "build").mkdir()
+    (tmp_path / "build" / "compile_commands.json").write_text("[]\n")
+    proc = _prepare(agent_binary, str(tmp_path), "--language", "cpp", "--json")
+    assert proc.returncode == 0, proc.stderr
+    (info,) = json.loads(proc.stdout)
+    assert info["languageName"] == "C++"
+    assert info["source"] == "found"
+    assert os.path.realpath(info["compileCommandsDir"]) == \
+        os.path.realpath(str(tmp_path / "build"))
+    assert any(a.startswith("--compile-commands-dir=")
+               for a in info["serverArguments"])
+
+
+def test_prepare_workspace_defaults(agent_binary, tmp_path):
+    """No directory means here; no language means C/C++ and Swift."""
+    proc = _prepare(agent_binary, "--json", cwd=str(tmp_path))
+    assert proc.returncode == 0, proc.stderr
+    infos = json.loads(proc.stdout)
+    assert [i["languageName"] for i in infos] == ["C++", "Swift"]
+    assert all(os.path.realpath(i["workspacePath"]) ==
+               os.path.realpath(str(tmp_path)) for i in infos)
+    # Nothing to prepare is an answer, with the reason, not a failure.
+    assert all(i["notes"] for i in infos)
+
+
+def test_prepare_workspace_text_output(agent_binary, tmp_path):
+    proc = _prepare(agent_binary, str(tmp_path), "--language", "python")
+    assert proc.returncode == 0, proc.stderr
+    text = proc.stdout.decode()
+    assert "Python" in text and "source:" in text and "cross-file:" in text
+
+
+def test_prepare_workspace_rejects_bad_input(agent_binary, tmp_path):
+    missing = _prepare(agent_binary, str(tmp_path / "nope"))
+    assert missing.returncode == 1 and b"not a directory" in missing.stderr
+    lang = _prepare(agent_binary, str(tmp_path), "--language", "cobol")
+    assert lang.returncode == 2 and b"unknown language" in lang.stderr
+    stray = _prepare(agent_binary, str(tmp_path), "--allow-write")
+    assert stray.returncode == 2
+    for proc in (missing, lang, stray):
+        assert proc.stdout == b""

@@ -129,18 +129,16 @@ void LSPClient::setGitSha(const std::string& sha) {
     }
 }
 
-// Helper to find an executable in common paths
+// Find a language server by name.
+//
+// PATH first, in order: it is how the person who set this machine up
+// said which copy of a tool they want, and a newer clangd put ahead of
+// the distribution's must win. The fixed directories after it are a
+// fallback for the common case of a PATH that says very little -- a
+// non-interactive ssh shell, a GUI application -- and only catch what
+// PATH did not name.
 static std::string findExecutable(const std::string& name) {
-    // Common paths to search
-    std::vector<std::string> searchPaths = {
-        "/usr/local/bin",
-        "/usr/bin",
-        "/opt/homebrew/bin",
-        std::string(std::getenv("HOME") ? std::getenv("HOME") : "") + "/.cargo/bin",
-        std::string(std::getenv("HOME") ? std::getenv("HOME") : "") + "/.local/bin",
-    };
-
-    // Also check PATH environment variable
+    std::vector<std::string> searchPaths;
     if (const char* pathEnv = std::getenv("PATH")) {
         std::string pathStr(pathEnv);
         std::string::size_type start = 0;
@@ -156,8 +154,14 @@ static std::string findExecutable(const std::string& name) {
             searchPaths.push_back(pathStr.substr(start));
         }
     }
+    const std::string home = std::getenv("HOME") ? std::getenv("HOME") : "";
+    for (const char* dir : {"/usr/local/bin", "/usr/bin", "/opt/homebrew/bin"})
+        searchPaths.push_back(dir);
+    if (!home.empty()) {
+        for (const char* sub : {"/.cargo/bin", "/.local/bin", "/go/bin"})
+            searchPaths.push_back(home + sub);
+    }
 
-    // Search for the executable
     for (const auto& dir : searchPaths) {
         std::string fullPath = dir + "/" + name;
         if (access(fullPath.c_str(), X_OK) == 0) {
@@ -165,7 +169,7 @@ static std::string findExecutable(const std::string& name) {
         }
     }
 
-    // Fallback to just the name (rely on PATH)
+    // Not found: the bare name, which callers report as "not installed".
     return name;
 }
 
@@ -310,7 +314,10 @@ void LSPClient::stop() {
 }
 
 bool LSPClient::isReady() const {
-    return initialized_ && running_;
+    // A server that has exited is not ready, whatever the handshake
+    // said: the owner of this client uses the answer to decide whether
+    // to start a new one.
+    return initialized_ && running_ && process_ && process_->isRunning();
 }
 
 LSPError LSPClient::didOpen(
@@ -1046,8 +1053,25 @@ LSPResponse LSPClient::sendRequest(
     // Wait for response with timeout
     std::future<LSPResponse> future = pending->promise.get_future();
 
-    // Use wait_for to add timeout and logging
-    auto status = future.wait_for(std::chrono::seconds(30));
+    // Wait in short slices so that a server which died is noticed at
+    // once rather than after the full timeout: nothing will ever answer
+    // a request written to a process that is gone.
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+    auto status = std::future_status::timeout;
+    while (std::chrono::steady_clock::now() < deadline) {
+        status = future.wait_for(std::chrono::milliseconds(100));
+        if (status != std::future_status::timeout) break;
+        if (!process_->isRunning()) {
+            // One last look: the reply may have been read just before
+            // the exit was.
+            status = future.wait_for(std::chrono::milliseconds(50));
+            if (status != std::future_status::timeout) break;
+            spdlog::error("[LSPClient] language server exited before answering {}", method);
+            std::lock_guard<std::mutex> lock(requestsMutex_);
+            pendingRequests_.erase(id);
+            throw std::runtime_error("language server exited");
+        }
+    }
     if (status == std::future_status::timeout) {
         spdlog::error("[LSPClient] Timeout waiting for response to  {}", method);
         std::lock_guard<std::mutex> lock(requestsMutex_);

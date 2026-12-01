@@ -315,7 +315,9 @@ class Agent:
     def _stderr_loop(self):
         try:
             while True:
-                chunk = self.proc.stderr.read(4096)
+                # read1: what is there now. read(n) waits for n bytes,
+                # so nothing was visible until the agent exited.
+                chunk = self.proc.stderr.read1(4096)
                 if not chunk:
                     break
                 self.stderr.extend(chunk)

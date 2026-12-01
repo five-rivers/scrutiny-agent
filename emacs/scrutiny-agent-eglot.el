@@ -189,10 +189,17 @@ In a remote buffer on a configured scrutiny-agent host with a known
 language, produces an agent-tunneled server; otherwise returns
 FALLBACK (e.g. the usual local command list) so non-remote buffers
 behave exactly as before."
-  (lambda (&optional _interactive _project)
+  (lambda (&optional _interactive project)
+    ;; The server's working directory is the PROJECT's root, which eglot
+    ;; hands over; `default-directory' here is still the buffer's, and a
+    ;; server started in a subdirectory does not find the project's
+    ;; compile database or manifest.
     (let* ((host (scrutiny-agent-eglot--host default-directory))
            (lang (scrutiny-agent-eglot--language major-mode))
-           (workspace (file-local-name (expand-file-name default-directory))))
+           (root (or (and project (fboundp 'project-root)
+                          (project-root project))
+                     default-directory))
+           (workspace (file-local-name (expand-file-name root))))
       (if (and host lang)
           (list 'eglot-lsp-server
                 :process (lambda ()
