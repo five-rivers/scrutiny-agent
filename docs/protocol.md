@@ -288,20 +288,32 @@ base64 alone had been *adding* 34-78 % to every large reply.
 1002 INVALID_REQUEST     malformed JSON or missing/mistyped params
 1003 GIT_FAILED          git subprocess non-zero exit (message carries stderr)
 1004 LSP_FAILED          language server unavailable/crashed
-1005 PERMISSION_DENIED   path outside the fs sandbox allowed roots
+1005 PERMISSION_DENIED   path outside the allowed roots
 1006 VERSION_MISMATCH    protocol version negotiation failed
 1007 CANCELLED           request cancelled by the client
 ```
 
 ## fs sandbox
 
-Every path given to `fs.readFile` / `fs.listDirectory` is anchored
-under `$HOME` if relative, symlink-resolved with `realpath()`, then
-checked against the allowed roots (`--allow-root`, repeatable;
-default `$HOME`). The kernel only ever sees the canonical path
-(closes the symlink-swap TOCTOU window). Outside every root →
-`PERMISSION_DENIED` (1005), distinct from `NOT_FOUND` (1001) — the
-distinction is load-bearing for client UI.
+Every path a request names is anchored under `$HOME` if relative,
+symlink-resolved with `realpath()`, then checked against the allowed
+roots (`--allow-root`, repeatable; default `$HOME`). Outside every
+root → `PERMISSION_DENIED` (1005), distinct from `NOT_FOUND` (1001) —
+the distinction is load-bearing for client UI.
+
+This applies to every method that takes a path: `fs.*`; the `path` /
+`repoPath` / `installDir` of `git.*` and `watch.head`; the `repoPath`
+of `git.exec` / `git.spawn`, a `GIT_INDEX_FILE` in their `env`, and a
+remote they name by local path; the `workspacePath` of `lsp.*`,
+`lsp.tunnelOpen` and `index.create`; and the `filePath` of an `lsp.*`
+query. For `fs.*` and the git methods the kernel only ever sees the
+canonical path (closes the symlink-swap TOCTOU window); the LSP
+methods are checked but keep the client's spelling, which the client's
+file URIs share. The agent's own storage (`cacheDir` of `diffcache.*`,
+`cacheDBPath` of `index.create`) is not subject to the roots.
+
+`$/cancelRequest` for a running `git.exec` kills git and the request
+answers `CANCELLED` (1007).
 
 ## Credential broker
 

@@ -522,6 +522,68 @@
     (fundamental-mode)
     (should-not (scrutiny-agent-xref-backend))))
 
+;; The workspace a language query runs in is the project's root, found
+;; with one round trip per buffer -- not the file's directory, which
+;; gave every directory a server that could not see the project.
+
+(ert-deftest scrutiny-agent-ui-workspace-is-the-project-root ()
+  (with-temp-buffer
+    (let ((calls 0) asked)
+      (cl-letf (((symbol-function 'scrutiny-agent-request)
+                 (lambda (_conn method params &optional _timeout)
+                   (cl-incf calls)
+                   (should (equal method "fs.statBatch"))
+                   (setq asked (append (plist-get params :paths) nil))
+                   (list :stats
+                         (vconcat
+                          (mapcar (lambda (p)
+                                    (list :exists
+                                          (if (equal p "/src/proj/.git")
+                                              t :json-false)))
+                                  asked))))))
+        (should (equal (scrutiny-agent-ui--workspace-for
+                        'conn "/src/proj/lib/deep/a.py")
+                       "/src/proj/"))
+        ;; Nearest first, so a nested repository wins over its parent.
+        (should (equal (car asked) "/src/proj/lib/deep/.git"))
+        (should (equal (car (last asked)) "/src/.git"))
+        ;; Asked once: the second answer costs no round trip.
+        (should (equal (scrutiny-agent-ui--workspace-for
+                        'conn "/src/proj/lib/deep/a.py")
+                       "/src/proj/"))
+        (should (= calls 1))))))
+
+(ert-deftest scrutiny-agent-ui-workspace-falls-back-to-the-directory ()
+  (with-temp-buffer
+    (let ((calls 0))
+      (cl-letf (((symbol-function 'scrutiny-agent-request)
+                 (lambda (_conn _method params &optional _timeout)
+                   (cl-incf calls)
+                   (list :stats
+                         (vconcat (mapcar (lambda (_) (list :exists :json-false))
+                                          (plist-get params :paths)))))))
+        ;; No marker anywhere: the file's directory, and remembered.
+        (should (equal (scrutiny-agent-ui--workspace-for 'conn "/src/x/a.py")
+                       "/src/x/"))
+        (should (equal (scrutiny-agent-ui--workspace-for 'conn "/src/x/a.py")
+                       "/src/x/"))
+        (should (= calls 1))
+        ;; Not connected: no request, the directory, and nothing kept, so
+        ;; the question is asked properly once a connection exists.
+        (should (equal (scrutiny-agent-ui--workspace-for nil "/src/y/b.py")
+                       "/src/y/"))
+        (should (= calls 1))
+        (should-not (equal (car scrutiny-agent-ui--workspace) "/src/y/b.py"))))))
+
+(ert-deftest scrutiny-agent-ui-workspace-survives-a-failed-request ()
+  (with-temp-buffer
+    (cl-letf (((symbol-function 'scrutiny-agent-request)
+               (lambda (&rest _)
+                 (signal 'scrutiny-agent-rpc-error (list 1000 "boom")))))
+      (should (equal (scrutiny-agent-ui--workspace-for 'conn "/src/x/a.py")
+                     "/src/x/"))
+      (should-not scrutiny-agent-ui--workspace))))
+
 (ert-deftest scrutiny-agent-xref-position-is-zero-based ()
   (with-temp-buffer
     (insert "line one\nline two\n")

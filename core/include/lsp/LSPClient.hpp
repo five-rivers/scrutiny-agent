@@ -230,6 +230,12 @@ public:
     // Accessors
     Language language() const { return language_; }
 
+    /// The executable and base arguments for `lang`'s server, or nullopt
+    /// when none is configured. The single definition of "which server
+    /// runs for which language"; `executable` is an absolute path when
+    /// the binary was found and the bare name when it was not.
+    static std::optional<LanguageServerConfig> getServerConfig(Language lang);
+
     /// What `start()` discovered/generated for this workspace (compile
     /// database, index store, notes). Valid after `start()`.
     const WorkspaceInfo& workspaceInfo() const { return workspaceInfo_; }
@@ -244,7 +250,6 @@ public:
 
 private:
     // Configuration
-    static std::optional<LanguageServerConfig> getServerConfig(Language lang);
     static std::string getLanguageId(Language lang);
 
     // Protocol methods

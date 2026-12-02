@@ -1191,7 +1191,8 @@ void handleStagedDiff(const Responder& rsp, const json& params) {
 // subprocesses, not libgit2, so no GitGuard is needed (independent
 // processes are inherently parallel-safe).
 
-struct GitRun { int exitCode; std::string out; std::string err; };
+struct GitRun { int exitCode; std::string out; std::string err;
+                bool cancelled = false; };
 
 // Run `git` with optional extra environment ("KEY=VALUE" entries set in
 // the child before exec) and separate stdout/stderr capture. `runGit`
@@ -1224,9 +1225,21 @@ int cloexecPipe(int fds[2]) {
 #endif
 }
 
+// The command is over when IT exits, not when the last process holding
+// its output pipes does: a hook or a credential helper that leaves
+// something running in the background keeps those pipes open for as
+// long as it lives, and waiting for end-of-file then holds the request
+// (and a worker thread) hostage to it. So the child is watched as well
+// as its pipes, and once it is gone only what is already written is
+// taken.
+//
+// `cancelKey`, when given, is the request this runs for: a
+// `$/cancelRequest` naming it kills the child and the result says
+// `cancelled`.
 GitRun runProc(const std::string& exe, const std::vector<std::string>& args,
                 const std::string& cwd, const std::vector<std::string>& env,
-                const std::string* input = nullptr) {
+                const std::string* input = nullptr,
+                const std::string* cancelKey = nullptr) {
     int outfd[2], errfd[2], infd[2] = {-1, -1};
     if (cloexecPipe(outfd) != 0) return {-1, "", ""};
     if (cloexecPipe(errfd) != 0) { ::close(outfd[0]); ::close(outfd[1]);
@@ -1291,8 +1304,32 @@ GitRun runProc(const std::string& exe, const std::vector<std::string>& args,
                            {infd[1], POLLOUT, 0}};
     int open = 2;
     char buf[65536];
+    bool exited = false, cancelled = false;
+    int status = 0;
     while (open > 0) {
-        if (::poll(pf, 3, -1) < 0) { if (errno == EINTR) continue; break; }
+        const int ready = ::poll(pf, 3, 100);
+        if (ready < 0) { if (errno == EINTR) continue; break; }
+        if (cancelKey != nullptr && !cancelled && !exited &&
+            g_cancel.isCancelled(*cancelKey)) {
+            ::kill(pid, SIGKILL);
+            cancelled = true;
+        }
+        if (!exited && ::waitpid(pid, &status, WNOHANG) == pid) {
+            exited = true;
+            // Take what it wrote before it went, and nothing after.
+            for (int i = 0; i < 2; ++i) {
+                if (pf[i].fd < 0) continue;
+                ::fcntl(pf[i].fd, F_SETFL,
+                        ::fcntl(pf[i].fd, F_GETFL) | O_NONBLOCK);
+                ssize_t r;
+                while ((r = ::read(pf[i].fd, buf, sizeof(buf))) > 0)
+                    (i == 0 ? out : errOut).append(buf, static_cast<size_t>(r));
+                ::close(pf[i].fd);
+                pf[i].fd = -1;
+            }
+            break;
+        }
+        if (ready == 0) continue;
         if (pf[2].fd >= 0 && (pf[2].revents & (POLLOUT | POLLERR | POLLHUP))) {
             const ssize_t w = ::write(pf[2].fd, input->data() + fed,
                                       input->size() - fed);
@@ -1316,8 +1353,8 @@ GitRun runProc(const std::string& exe, const std::vector<std::string>& args,
         }
     }
     if (pf[2].fd >= 0) ::close(pf[2].fd);
-    int status = 0;
-    while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+    if (!exited)
+        while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
     int code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
     if (logOn(LogLevel::Debug)) {
         std::string a;
@@ -1327,13 +1364,14 @@ GitRun runProc(const std::string& exe, const std::vector<std::string>& args,
                  std::to_string(out.size()) + " errBytes=" +
                  std::to_string(errOut.size()));
     }
-    return {code, std::move(out), std::move(errOut)};
+    return {code, std::move(out), std::move(errOut), cancelled};
 }
 
 GitRun runGitEnv(const std::vector<std::string>& args, const std::string& cwd,
                  const std::vector<std::string>& env,
-                 const std::string* input = nullptr) {
-    return runProc("git", args, cwd, env, input);
+                 const std::string* input = nullptr,
+                 const std::string* cancelKey = nullptr) {
+    return runProc("git", args, cwd, env, input, cancelKey);
 }
 
 GitRun runGit(const std::vector<std::string>& args, const std::string& cwd) {
@@ -1370,7 +1408,8 @@ bool reqStrOptional(const json& params, const char* key, std::string& out) {
 // Defined with the credential broker further down; git.exec needs it
 // for the subcommands that can hit the network.
 GitRun runGitBrokered(const std::vector<std::string>& args,
-                      const std::string& cwd, const std::string& authOpId);
+                      const std::string& cwd, const std::string& authOpId,
+                      const std::string* cancelKey = nullptr);
 
 // ---- git.exec policy -------------------------------------------------
 //
@@ -1820,6 +1859,41 @@ bool gitExecNeedsCredentials(const std::string& subcommand) {
            subcommand == "clone" || subcommand == "submodule";
 }
 
+// A remote may be named by path (`git fetch /srv/other.git`,
+// `git ls-remote ../sibling`, `file:///...`), and git then reads that
+// repository -- wherever it is. Any argument of a network subcommand
+// that names something existing on this host must therefore be inside
+// the roots, like every other path a client names. Remote NAMES and
+// refspecs do not exist as paths (or exist inside the work tree, which
+// is inside the roots) and pass untouched.
+std::optional<std::string> resolveAndAuthorize(
+    const std::string& userPath, int& code, std::string& err);
+bool gitRemotePathsPermitted(const std::string& subcommand,
+                             const std::vector<std::string>& args,
+                             const std::string& repoPath, std::string& err) {
+    if (!gitExecNeedsCredentials(subcommand)) return true;
+    bool past = false;
+    for (const auto& a : args) {
+        if (!past) { if (a == subcommand) past = true; continue; }
+        if (a.empty() || a[0] == '-') continue;
+        std::string candidate = a;
+        if (candidate.rfind("file://", 0) == 0) candidate = candidate.substr(7);
+        else if (candidate.find("://") != std::string::npos) continue;
+        if (candidate.empty()) continue;
+        if (candidate[0] != '/') candidate = repoPath + "/" + candidate;
+        struct stat st{};
+        if (::lstat(candidate.c_str(), &st) != 0) continue;   // not a path
+        int code = 0;
+        std::string why;
+        if (!resolveAndAuthorize(candidate, code, why)) {
+            err = "argument '" + a + "' names a repository outside the "
+                  "agent's allowed roots";
+            return false;
+        }
+    }
+    return true;
+}
+
 // git.exec { repoPath, args[], authOpId? }
 //        -> { exitCode, stdout, stderr, truncated }
 // Runs one allowlisted git subcommand in repoPath. Output is capped so
@@ -1967,6 +2041,10 @@ void handleGitExec(const Responder& rsp, const json& params) {
         if (!canonRepo) { rsp.error(code, why); return; }
         repoPath = *canonRepo;
     }
+    if (!gitRemotePathsPermitted(subcommand, args, repoPath, err)) {
+        rsp.error(kPermissionDenied, err);
+        return;
+    }
     if (logOn(LogLevel::Info))
         logWrite(LogLevel::Info,
                  "git.exec " + subcommand + " in " + repoPath);
@@ -2010,15 +2088,21 @@ void handleGitExec(const Responder& rsp, const json& params) {
                       "'stdinBase64'; use git.spawn");
             return;
         }
-        g = runGitBrokered(argv, repoPath, authOpId);
+        g = runGitBrokered(argv, repoPath, authOpId, &rsp.idKey);
     } else {
-        g = runGitEnv(argv, repoPath, env, input ? &*input : nullptr);
+        g = runGitEnv(argv, repoPath, env, input ? &*input : nullptr,
+                      &rsp.idKey);
     }
     // Whatever this command changed on disk is announced (fs.changed)
     // BEFORE its reply, so a client that keeps a copy of the
     // directories involved has an up-to-date one by the time it reads
     // the exit code. Its next question is about exactly those files.
     fsBarrier();
+    if (g.cancelled) {
+        rsp.error(kCancelled, "request cancelled; git " + subcommand +
+                                  " was killed");
+        return;
+    }
 
     bool truncated = false;
     if (g.out.size() > kGitExecMaxOutput) {
@@ -3184,10 +3268,13 @@ void handleFsChmod(const Responder& rsp, const json& params) {
 // (correctness is unaffected; the cache is a pure perf layer).
 
 struct LspSession {
-    GRCLSPClient* client = nullptr;
+    GRCLSPClient* client = nullptr;            // guarded by mu
     std::mutex mu;                             // one in-flight req / session
     std::map<std::string, int32_t> versions;   // file_uri -> last version
 };
+
+// Sessions that currently have a server (for meta.stat).
+std::atomic<int> g_lspLive{0};
 
 std::mutex g_lspMu;
 std::map<std::string, std::unique_ptr<LspSession>> g_lspSessions;
@@ -3238,12 +3325,41 @@ std::string lspInstallHint(int32_t lang) {
     }
 }
 
+// Get the session for (workspace, language) with its server running,
+// and with `lk` holding the session's mutex. nullptr + errMsg (and `lk`
+// released) when no server can be started.
+//
+// The server is started under the SESSION's mutex, not the table's:
+// starting one can take a minute (workspace preparation may run cmake),
+// and every other workspace's queries must not queue behind that.
+//
+// A session whose server has died is restarted here, on the next
+// request for it. A crashed language server used to be permanent: the
+// session stayed in the table, every later query failed against the
+// dead process, and only a reconnect cleared it.
 LspSession* lspSessionFor(const std::string& workspace, int32_t lang,
+                          std::unique_lock<std::mutex>& lk,
                           std::string& errMsg) {
     const std::string key = workspace + "\x1f" + std::to_string(lang);
-    std::lock_guard<std::mutex> g(g_lspMu);
-    auto it = g_lspSessions.find(key);
-    if (it != g_lspSessions.end()) return it->second.get();
+    LspSession* s = nullptr;
+    {
+        std::lock_guard<std::mutex> g(g_lspMu);
+        auto& slot = g_lspSessions[key];
+        if (!slot) slot = std::make_unique<LspSession>();
+        s = slot.get();   // node-based map: stable for the process's life
+    }
+    lk = std::unique_lock<std::mutex>(s->mu);
+    if (s->client != nullptr && !grc_lsp_client_is_ready(s->client)) {
+        if (logOn(LogLevel::Warn))
+            logWrite(LogLevel::Warn, "lsp session lang=" + std::to_string(lang) +
+                     " ws='" + workspace + "': the language server has exited; "
+                     "starting a new one");
+        grc_lsp_client_destroy(s->client);
+        s->client = nullptr;
+        s->versions.clear();      // the new server has no documents open
+        g_lspLive.fetch_sub(1);
+    }
+    if (s->client != nullptr) return s;
 
     // Resolve the configured server path up front: it is the single
     // most useful datum when "why did LSP fail?" -- include it both in
@@ -3263,6 +3379,7 @@ LspSession* lspSessionFor(const std::string& workspace, int32_t lang,
                  " -- to fix: " + lspInstallHint(lang);
         if (logOn(LogLevel::Error))
             logWrite(LogLevel::Error, "lsp session create FAILED " + errMsg);
+        lk.unlock();
         return nullptr;
     }
     GRCError serr = grc_lsp_client_start(client);
@@ -3274,17 +3391,16 @@ LspSession* lspSessionFor(const std::string& workspace, int32_t lang,
                  " -- to fix: " + lspInstallHint(lang);
         if (logOn(LogLevel::Error))
             logWrite(LogLevel::Error, "lsp session start FAILED " + errMsg);
+        lk.unlock();
         return nullptr;
     }
-    auto session = std::make_unique<LspSession>();
-    session->client = client;
-    LspSession* ptr = session.get();
-    g_lspSessions.emplace(key, std::move(session));
+    s->client = client;
+    g_lspLive.fetch_add(1);
     if (logOn(LogLevel::Info))
         logWrite(LogLevel::Info, "lsp session ready lang=" +
                  std::to_string(lang) + " server='" + serverPath +
                  "' ws='" + workspace + "'");
-    return ptr;
+    return s;
 }
 
 // Sync a document into the server (did_open first time, else
@@ -3350,8 +3466,20 @@ bool lspCommon(const Responder& rsp, const json& p, const char* method,
         while (base.size() > 1 && base.back() == '/') base.pop_back();
         filePath = base + "/" + filePath;
     }
+    // The file is a path a client named, and a language server reads
+    // what it is pointed at. (It need not exist: an unsaved buffer's
+    // text travels in `fileContent`.)
+    {
+        int code = 0;
+        std::string why;
+        if (!resolveAndAuthorizeForCreate(filePath, code, why)) {
+            rsp.error(code, why);
+            return false;
+        }
+    }
     uri = "file://" + filePath;
-    const char* lid = grc_language_id(static_cast<GRCLanguage>(lang));
+    const char* lid = grc_language_id_for_file(static_cast<GRCLanguage>(lang),
+                                               filePath.c_str());
     langId = lid != nullptr ? lid : "plaintext";
     return true;
 }
@@ -3385,9 +3513,9 @@ void handleLspWorkspaceInfo(const Responder& rsp, const json& p) {
         return;
     }
     std::string err;
-    LspSession* s = lspSessionFor(ws, lit->get<int32_t>(), err);
+    std::unique_lock<std::mutex> g;
+    LspSession* s = lspSessionFor(ws, lit->get<int32_t>(), g, err);
     if (s == nullptr) { rsp.error(kLspFailed, err); return; }
-    std::lock_guard<std::mutex> g(s->mu);
     char* raw = grc_lsp_client_workspace_info_json(s->client);
     json info = json::object();
     if (raw != nullptr) {
@@ -3436,11 +3564,11 @@ void handleLspLocations(const Responder& rsp, const json& p,
         return true;
     };
     std::string err;
-    LspSession* s = lspSessionFor(ws, lang, err);
+    std::unique_lock<std::mutex> g;
+    LspSession* s = lspSessionFor(ws, lang, g, err);
     if (s == nullptr) {
         if (!textFallback("no language server: " + err)) return;
     } else {
-        std::lock_guard<std::mutex> g(s->mu);
         lspSyncDoc(s, uri, langId, content);
         GRCError e;
         if (references) {
@@ -3483,9 +3611,9 @@ void handleLspHover(const Responder& rsp, const json& p) {
     GRCPosition pos{};
     if (!lspPos(rsp, p, "lsp.hover", pos)) return;
     std::string err;
-    LspSession* s = lspSessionFor(ws, lang, err);
+    std::unique_lock<std::mutex> g;
+    LspSession* s = lspSessionFor(ws, lang, g, err);
     if (s == nullptr) { rsp.error(kLspFailed, err); return; }
-    std::lock_guard<std::mutex> g(s->mu);
     lspSyncDoc(s, uri, langId, content);
     GRCHover h{};
     GRCError e = grc_lsp_client_hover(s->client, uri.c_str(), pos, &h);
@@ -3513,9 +3641,9 @@ void handleLspDocumentSymbols(const Responder& rsp, const json& p) {
                    content))
         return;
     std::string err;
-    LspSession* s = lspSessionFor(ws, lang, err);
+    std::unique_lock<std::mutex> g;
+    LspSession* s = lspSessionFor(ws, lang, g, err);
     if (s == nullptr) { rsp.error(kLspFailed, err); return; }
-    std::lock_guard<std::mutex> g(s->mu);
     lspSyncDoc(s, uri, langId, content);
     GRCDocumentSymbolArray out{};
     GRCError e = grc_lsp_client_document_symbols(s->client, uri.c_str(), &out);
@@ -3543,9 +3671,9 @@ void handleLspWorkspaceSymbols(const Responder& rsp, const json& p) {
     }
     int32_t lang = lit->get<int32_t>();
     std::string err;
-    LspSession* s = lspSessionFor(ws, lang, err);
+    std::unique_lock<std::mutex> g;
+    LspSession* s = lspSessionFor(ws, lang, g, err);
     if (s == nullptr) { rsp.error(kLspFailed, err); return; }
-    std::lock_guard<std::mutex> g(s->mu);
     GRCSymbolInformationArray out{};
     GRCError e =
         grc_lsp_client_workspace_symbols(s->client, query.c_str(), &out);
@@ -3575,9 +3703,9 @@ void handleLspFoldingRange(const Responder& rsp, const json& p) {
     if (!lspCommon(rsp, p, "lsp.foldingRange", ws, lang, uri, langId, content))
         return;
     std::string err;
-    LspSession* s = lspSessionFor(ws, lang, err);
+    std::unique_lock<std::mutex> g;
+    LspSession* s = lspSessionFor(ws, lang, g, err);
     if (s == nullptr) { rsp.error(kLspFailed, err); return; }
-    std::lock_guard<std::mutex> g(s->mu);
     lspSyncDoc(s, uri, langId, content);
     GRCFoldingRangeArray out{};
     GRCError e = grc_lsp_client_folding_range(s->client, uri.c_str(), &out);
@@ -3845,10 +3973,16 @@ void handleTunnelOpen(const Responder& rsp, const json& p) {
                   "language server not installed: " + serverPath);
         return;
     }
-    // Per-server args, mirroring LSPClient::getServerConfig.
+    // The server's own arguments, from the same table the query path
+    // starts it from (LSPClient::getServerConfig).
     std::vector<std::string> args;
-    if (lang == GRC_LANG_TYPESCRIPT || lang == GRC_LANG_JAVASCRIPT)
-        args.push_back("--stdio");
+    if (char* raw = grc_language_server_args_json(static_cast<GRCLanguage>(lang))) {
+        const json parsed = json::parse(raw, nullptr, false);
+        grc_free_string(raw);
+        if (parsed.is_array())
+            for (const auto& a : parsed)
+                if (a.is_string()) args.push_back(a.get<std::string>());
+    }
 
     // in[1] -> parent writes; out[0] -> parent reads. All parent-held
     // ends are CLOEXEC immediately so concurrently forked children
@@ -4448,10 +4582,11 @@ std::string resolveRoot(const std::string& p) {
 // Run a credential-brokered git op (clone/fetch). Returns the GitRun;
 // sets `err` for the caller's error message.
 GitRun runGitBrokered(const std::vector<std::string>& args,
-                      const std::string& cwd, const std::string& authOpId) {
+                      const std::string& cwd, const std::string& authOpId,
+                      const std::string* cancelKey) {
     CredBroker br;
     if (!br.start(authOpId, cwd)) return {-1, "", "cred broker setup failed"};
-    GitRun g = runGitEnv(args, cwd, credEnv(br.sockPath));
+    GitRun g = runGitEnv(args, cwd, credEnv(br.sockPath), nullptr, cancelKey);
     br.stop();
     return g;
 }
@@ -4508,6 +4643,10 @@ void handleGitSpawn(const Responder& rsp, const json& params) {
         auto canonRepo = resolveAndAuthorize(repoPath, code, why);
         if (!canonRepo) { rsp.error(code, why); return; }
         repoPath = *canonRepo;
+    }
+    if (!gitRemotePathsPermitted(subcommand, args, repoPath, err)) {
+        rsp.error(kPermissionDenied, err);
+        return;
     }
     std::vector<std::string> env;
     if (!gitEnvFromParams(rsp, params, repoPath, env)) return;
@@ -4975,11 +5114,7 @@ json queueStat();
 // Connection Log. { lanes:{...}, lspSessions, uptimeMs, gitParallel,
 // logLevel, agentVersion }.
 void handleMetaStat(const Responder& rsp, const json&) {
-    size_t sessions;
-    {
-        std::lock_guard<std::mutex> g(g_lspMu);
-        sessions = g_lspSessions.size();
-    }
+    const size_t sessions = static_cast<size_t>(std::max(0, g_lspLive.load()));
     size_t tunnels;
     {
         std::lock_guard<std::mutex> g(g_tunMu);
@@ -5083,11 +5218,14 @@ void handleMetaCapabilities(const Responder& rsp, const json&) {
             // when $HOME is not itself inside the allowed roots.
             {"home", remoteHome()},
             {"description",
-             "fs.readFile and fs.listDirectory resolve symlinks, then "
-             "require the canonical path to lie inside a configured "
-             "allowed root (--allow-root, repeatable; default $HOME). "
-             "Relative paths anchor under $HOME (resolveRoot). Paths "
-             "outside every allowed root fail PERMISSION_DENIED."}}},
+             "Every path a request names -- fs.*, the repository of a "
+             "git.* method, the workspace and file of an lsp.* or "
+             "index.* method, a watch -- is symlink-resolved and must "
+             "lie inside a configured allowed root (--allow-root, "
+             "repeatable; default $HOME), or the request fails "
+             "PERMISSION_DENIED. Relative paths anchor under $HOME. "
+             "The agent's own cache locations (diffcache cacheDir, "
+             "index cacheDBPath) are not subject to the roots."}}},
         {"languageServers", json{
             {"binaries", lspBinaries},
             {"description",
@@ -5194,7 +5332,7 @@ void handleLogsTail(const Responder& rsp, const json& params) {
                     {"text", text}});
 }
 
-void dispatch(const std::string& method, const Responder& rsp, const json& params) {
+void dispatchAuthorized(const std::string& method, const Responder& rsp, const json& params) {
     if (method == "meta.hello") {
         handleHello(rsp, params);
     } else if (method == "git.headSha") {
@@ -5306,6 +5444,81 @@ void dispatch(const std::string& method, const Responder& rsp, const json& param
     }
 }
 
+// ---- Paths a request names -------------------------------------------
+//
+// The allowed roots are the agent's promise about what a client can
+// reach, and a promise kept by some methods and not others is not one.
+// fs.* and git.exec authorize their own paths (they need the canonical
+// result in ways particular to each). Every OTHER method that takes a
+// repository or a workspace is listed here and checked before its
+// handler runs, so that adding a method means adding a line, and
+// forgetting to is visible in one place.
+//
+//   Canonical  resolve + authorize, and hand the handler the canonical
+//              path (git: the kernel then sees only what was checked).
+//   Check      resolve + authorize, and leave the spelling alone (LSP:
+//              the client's file URIs are written the client's way, and
+//              a server must see one spelling of its workspace).
+//   Create     as Check, for a directory that may not exist yet (a
+//              clone's reply names the checkout the way the client
+//              named its parent).
+//
+// Not covered, deliberately: `cacheDBPath` (index.create) and `cacheDir`
+// (diffcache.*). Those name the agent's own storage, which clients keep
+// under $HOME outside any source root.
+enum class PathRule { Canonical, Check, Create };
+struct PathParam { const char* method; const char* param; PathRule rule; };
+const PathParam kPathParams[] = {
+    {"git.headSha", "path", PathRule::Canonical},
+    {"git.repoMetadata", "path", PathRule::Canonical},
+    {"git.remotes", "path", PathRule::Canonical},
+    {"git.branches", "path", PathRule::Canonical},
+    {"git.commits", "path", PathRule::Canonical},
+    {"git.aheadBehind", "path", PathRule::Canonical},
+    {"git.checkoutBranch", "path", PathRule::Canonical},
+    {"git.diffForCommit", "path", PathRule::Canonical},
+    {"git.workingTreeDiff", "path", PathRule::Canonical},
+    {"git.stagedDiff", "path", PathRule::Canonical},
+    {"git.showFile", "path", PathRule::Canonical},
+    {"git.diff", "path", PathRule::Canonical},
+    {"git.isAncestor", "path", PathRule::Canonical},
+    {"git.fetch", "repoPath", PathRule::Canonical},
+    {"git.clone", "installDir", PathRule::Create},
+    {"git.ensureRepository", "installDir", PathRule::Create},
+    {"watch.head", "path", PathRule::Canonical},
+    {"index.create", "workspacePath", PathRule::Check},
+    {"lsp.gotoDefinition", "workspacePath", PathRule::Check},
+    {"lsp.findReferences", "workspacePath", PathRule::Check},
+    {"lsp.hover", "workspacePath", PathRule::Check},
+    {"lsp.documentSymbols", "workspacePath", PathRule::Check},
+    {"lsp.workspaceSymbols", "workspacePath", PathRule::Check},
+    {"lsp.foldingRange", "workspacePath", PathRule::Check},
+    {"lsp.workspaceInfo", "workspacePath", PathRule::Check},
+    {"lsp.tunnelOpen", "workspacePath", PathRule::Check},
+};
+
+void dispatch(const std::string& method, const Responder& rsp, const json& params) {
+    for (const auto& pp : kPathParams) {
+        if (method != pp.method) continue;
+        auto it = params.find(pp.param);
+        // Absent or mistyped: the handler's own INVALID_REQUEST says so.
+        if (it == params.end() || !it->is_string()) break;
+        int code = 0;
+        std::string why;
+        const std::string given = it->get<std::string>();
+        auto canon = pp.rule == PathRule::Create
+            ? resolveAndAuthorizeForCreate(given, code, why)
+            : resolveAndAuthorize(given, code, why);
+        if (!canon) { rsp.error(code, why); return; }
+        if (pp.rule != PathRule::Canonical) break;
+        json rewritten = params;
+        rewritten[pp.param] = *canon;
+        dispatchAuthorized(method, rsp, rewritten);
+        return;
+    }
+    dispatchAuthorized(method, rsp, params);
+}
+
 // ---- Work queue + worker pool ----------------------------------------
 
 struct Job {
@@ -5314,6 +5527,11 @@ struct Job {
     std::string method;
     json params;
     Lane lane;
+    // A request-level language-server query. These wait on a server --
+    // for minutes, while one indexes -- and they queue behind each other
+    // per session, each holding a worker thread while it does. Counted
+    // so that they cannot between them take every thread there is.
+    bool lsp = false;
 };
 
 // Plan defaults (Agent-side rate control): global cap 16 worker threads;
@@ -5323,6 +5541,11 @@ struct Job {
 constexpr int kPoolSize    = 16;
 constexpr int kNormalSlots = 8;
 constexpr int kBulkSlots   = 2;
+// At most this many workers run language-server queries at once; the
+// rest of such queries wait in their lane, in order. With normal and
+// bulk saturated as well, the pool would otherwise have nothing left
+// for an fs.stat.
+constexpr int kLspSlots    = 6;
 
 class WorkQueue {
 public:
@@ -5340,22 +5563,17 @@ public:
     bool pop(Job& out) {
         std::unique_lock<std::mutex> l(m_);
         while (true) {
-            int lane = pickRunnableLocked();
-            if (lane >= 0) {
-                out = std::move(q_[lane].front());
-                q_[lane].pop_front();
-                ++active_[lane];
-                return true;
-            }
+            if (takeRunnableLocked(out)) return true;
             if (stop_ && emptyLocked()) return false;
             cv_.wait(l);
         }
     }
 
-    void finish(Lane lane) {
+    void finish(Lane lane, bool lsp) {
         {
             std::lock_guard<std::mutex> l(m_);
             --active_[static_cast<int>(lane)];
+            if (lsp) --lspActive_;
         }
         // A freed slot may make a capped lane runnable for a waiter.
         cv_.notify_all();
@@ -5392,18 +5610,30 @@ private:
             if (!q_[i].empty()) return false;
         return true;
     }
-    // Highest-priority lane that has work AND a free slot, else -1.
-    int pickRunnableLocked() const {
+    // Take the first runnable job from the highest-priority lane that
+    // has one: the lane must have a free slot, and a language-server
+    // query additionally needs a free LSP slot -- one that does not is
+    // stepped over, so it never blocks the requests queued behind it.
+    bool takeRunnableLocked(Job& out) {
         for (int i = 0; i < kLaneCount; ++i) {
-            if (!q_[i].empty() && active_[i] < cap(i)) return i;
+            if (active_[i] >= cap(i)) continue;
+            for (auto it = q_[i].begin(); it != q_[i].end(); ++it) {
+                if (it->lsp && lspActive_ >= kLspSlots) continue;
+                out = std::move(*it);
+                q_[i].erase(it);
+                ++active_[i];
+                if (out.lsp) ++lspActive_;
+                return true;
+            }
         }
-        return -1;
+        return false;
     }
 
     std::mutex m_;
     std::condition_variable cv_;
     std::array<std::deque<Job>, kLaneCount> q_;
     std::array<int, kLaneCount> active_{};
+    int lspActive_ = 0;
     bool stop_ = false;
 };
 
@@ -5441,7 +5671,7 @@ void workerLoop() {
             }
         }
         g_cancel.forget(job.idKey);
-        g_queue.finish(job.lane);
+        g_queue.finish(job.lane, job.lsp);
     }
 }
 
@@ -5513,7 +5743,9 @@ void handleIncoming(const std::string& frameBody) {
     if (auto it = msg.find("lane"); it != msg.end() && it->is_string()) {
         lane = laneFromString(it->get<std::string>(), lane);
     }
-    g_queue.push(Job{id, id.dump(), method, params, lane});
+    const bool lspQuery = method.rfind("lsp.", 0) == 0 &&
+                          method.rfind("lsp.tunnel", 0) != 0;
+    g_queue.push(Job{id, id.dump(), method, params, lane, lspQuery});
 }
 
 }  // namespace
@@ -5544,7 +5776,21 @@ bool optionIsBoolean(const std::string& key) {
 bool applyOption(const std::string& key, const std::string& value,
                  StartupOptions& opts, std::string& err) {
     if (key == "log") { opts.logPath = value; return true; }
-    if (key == "log-level") { opts.logLevel = parseLogLevel(value); return true; }
+    if (key == "log-level") {
+        // An unknown word used to mean "off", silently: one typo and
+        // the log a person turned on to debug something stayed empty.
+        static const char* const kLevels[] = {"off", "error", "warn",
+                                              "info", "debug", "trace"};
+        for (const char* known : kLevels)
+            if (value == known) {
+                opts.logLevel = parseLogLevel(value);
+                return true;
+            }
+        err = "unknown log-level '" + value +
+              "' (off|error|warn|info|debug|trace); keeping the level "
+              "already in effect";
+        return false;
+    }
     if (key == "allow-root") { opts.allowedRoots.push_back(value); return true; }
     if (key == "allow-write") {
         g_allowWrite = !(value == "false" || value == "no" || value == "0");
@@ -5629,6 +5875,105 @@ bool applyConfigFile(const std::string& path, StartupOptions& opts) {
     return true;
 }
 
+// `scrutiny-agent --prepare-workspace <dir> [--language <name>] [--json]`
+//
+// Run workspace preparation by hand, from a shell on the host: the same
+// step a language query runs before it starts a server (find or generate
+// the compile database, locate an index store), without a client, a
+// connection or a server. For doing the slow part ahead of time, and for
+// seeing what the agent would find and what it would tell the user.
+//
+// This is a command a person runs as themselves in their own shell, so
+// the allowed roots do not apply: they bound what a CLIENT may name.
+int prepareWorkspaceMain(int argc, char** argv) {
+    struct Lang { const char* name; int id; const char* label; };
+    static const Lang kLangs[] = {
+        {"rust", 1, "Rust"}, {"python", 2, "Python"},
+        {"javascript", 3, "JavaScript"}, {"typescript", 4, "TypeScript"},
+        {"go", 5, "Go"}, {"cpp", 6, "C++"}, {"c++", 6, "C++"},
+        {"c", 7, "C"}, {"swift", 8, "Swift"}};
+    std::string dir;
+    std::vector<int> langs;
+    bool asJson = false;
+    for (int i = 1; i < argc; ++i) {
+        const std::string a = argv[i];
+        if (a == "--prepare-workspace") {
+            if (i + 1 < argc && argv[i + 1][0] != '-') dir = argv[++i];
+        } else if (a == "--language") {
+            const std::string v = i + 1 < argc ? asciiLower(argv[++i]) : "";
+            int id = 0;
+            for (const auto& l : kLangs)
+                if (v == l.name || v == std::to_string(l.id)) id = l.id;
+            if (id == 0) {
+                std::fprintf(stderr, "scrutiny-agent: unknown language '%s' "
+                             "(rust|python|javascript|typescript|go|cpp|c|swift)\n",
+                             v.c_str());
+                return 2;
+            }
+            langs.push_back(id);
+        } else if (a == "--json") {
+            asJson = true;
+        } else {
+            std::fprintf(stderr, "scrutiny-agent: --prepare-workspace does not "
+                         "take '%s'\n", a.c_str());
+            return 2;
+        }
+    }
+    if (dir.empty()) dir = ".";
+    char real[PATH_MAX];
+    struct stat st{};
+    if (::realpath(dir.c_str(), real) == nullptr || ::stat(real, &st) != 0 ||
+        !S_ISDIR(st.st_mode)) {
+        std::fprintf(stderr, "scrutiny-agent: not a directory: %s\n", dir.c_str());
+        return 1;
+    }
+    // Without --language: the two families preparation does anything for.
+    if (langs.empty()) langs = {6, 8};
+    json all = json::array();
+    for (int id : langs) {
+        char* raw = grc_prepare_workspace_json(real, static_cast<GRCLanguage>(id));
+        json info = json::parse(raw != nullptr ? raw : "{}", nullptr, false);
+        if (raw != nullptr) grc_free_string(raw);
+        if (!info.is_object()) info = json::object();
+        const char* label = "?";
+        for (const auto& l : kLangs) if (l.id == id) { label = l.label; break; }
+        info["languageName"] = label;
+        all.push_back(std::move(info));
+    }
+    if (asJson) {
+        std::printf("%s\n", all.dump(2).c_str());
+        return 0;
+    }
+    std::printf("workspace: %s\n", real);
+    for (const auto& info : all) {
+        auto str = [&](const char* k) {
+            auto it = info.find(k);
+            return it != info.end() && it->is_string() ? it->get<std::string>()
+                                                       : std::string();
+        };
+        std::printf("\n%s\n", str("languageName").c_str());
+        std::printf("  source:      %s\n", str("source").c_str());
+        std::printf("  cross-file:  %s\n",
+                    info.value("crossFileCapable", false) ? "yes" : "no");
+        if (!str("compileCommandsDir").empty())
+            std::printf("  compile db:  %s\n", str("compileCommandsDir").c_str());
+        if (!str("indexStorePath").empty())
+            std::printf("  index store: %s\n", str("indexStorePath").c_str());
+        if (auto it = info.find("serverArguments");
+            it != info.end() && it->is_array() && !it->empty()) {
+            std::printf("  server args:");
+            for (const auto& a : *it)
+                if (a.is_string()) std::printf(" %s", a.get<std::string>().c_str());
+            std::printf("\n");
+        }
+        if (auto it = info.find("notes"); it != info.end() && it->is_array())
+            for (const auto& n : *it)
+                if (n.is_string())
+                    std::printf("  note: %s\n", n.get<std::string>().c_str());
+    }
+    return 0;
+}
+
 int main(int argc, char** argv) {
     // askpass mode: git invoked us as `$GIT_ASKPASS "<prompt>"` with
     // SCRUTINY_CRED_SOCK set (the credential broker). Handle and exit
@@ -5651,6 +5996,9 @@ int main(int argc, char** argv) {
     // symlink resolution, lie inside one of these roots. Relative
     // values anchor under $HOME (same convention as the cache/clone
     // roots). If no --allow-root is given the floor is $HOME.
+    for (int i = 1; i < argc; ++i)
+        if (std::strcmp(argv[i], "--prepare-workspace") == 0)
+            return prepareWorkspaceMain(argc, argv);
     StartupOptions opts;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--version") == 0) {
@@ -5684,9 +6032,21 @@ int main(int argc, char** argv) {
                 "                           git.exec; repeatable\n"
                 "  --git-exec-preset <name> read-only | magit\n"
                 "  --git-exec-config <key>  extra `-c' key git.exec may set\n"
-                "  --log <path>             write a log file\n"
+                "  --git-exec-editor        let a git.exec request name the editor\n"
+                "                           git runs (implied by the magit preset;\n"
+                "                           this is command execution)\n"
+                "  --log <path>             write a log file (relative: under $HOME)\n"
+
                 "  --log-level <level>      off|error|warn|info|debug|trace\n"
                 "  --version                print '<version> proto <n>'\n"
+                "\n"
+                "       scrutiny-agent --prepare-workspace [dir] [--language <name>] [--json]\n"
+                "\n"
+                "  Prepare a project for its language server by hand and say\n"
+                "  what was found: the step a language query runs first (find\n"
+                "  or generate the compile database, locate an index store).\n"
+                "  May run cmake. dir defaults to the current directory;\n"
+                "  without --language, C/C++ and Swift are prepared.\n"
                 "  --help                   this text\n"
                 "\n"
                 "Every option has a config-file key of the same name without\n"
@@ -5720,7 +6080,10 @@ int main(int argc, char** argv) {
     const LogLevel wantLogLevel = opts.logLevel;
     std::vector<std::string>& rawAllowedRoots = opts.allowedRoots;
     if (!wantLogPath.empty() && wantLogLevel != LogLevel::Off) {
-        g_logPath = wantLogPath;
+        // Relative to $HOME, like every other relative path the agent
+        // is given: its working directory is whatever the transport
+        // left it in.
+        g_logPath = resolveRoot(wantLogPath);
         g_logLevel.store(static_cast<int>(wantLogLevel),
                          std::memory_order_relaxed);
     }

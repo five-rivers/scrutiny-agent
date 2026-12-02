@@ -151,5 +151,24 @@
         (should (member "generated_0000" names))
         (should (member "generated_2999" names))))))
 
+;; eglot hands the contact function the project; the server must start
+;; in the project's root, not in the directory of whichever buffer
+;; happened to start it.
+(ert-deftest scrutiny-agent-eglot-contact-uses-the-project-root ()
+  (require 'project)
+  (let ((scrutiny-agent-hosts '(("box" :transport ("sh"))))
+        (default-directory "/ssh:box:/src/proj/lib/deep/")
+        (major-mode 'python-mode)
+        opened)
+    (cl-letf (((symbol-function 'scrutiny-agent-eglot--bridge)
+               (lambda (host workspace lang)
+                 (setq opened (list host workspace lang))
+                 nil)))
+      (let ((contact (funcall (scrutiny-agent-eglot-contact)
+                              nil (cons 'transient "/ssh:box:/src/proj/"))))
+        (should (eq (car contact) 'eglot-lsp-server))
+        (funcall (plist-get (cdr contact) :process))
+        (should (equal opened '("box" "/src/proj/" 2)))))))
+
 (provide 'scrutiny-agent-eglot-tests)
 ;;; scrutiny-agent-eglot-tests.el ends here

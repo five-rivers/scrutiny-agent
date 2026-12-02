@@ -196,9 +196,10 @@ def test_watch_survives_repo_deletion(fresh_agent, repo_factory):
     fresh_agent.notify("watch.stop", {"watchId": watch_id})
 
 
-def test_agent_shuts_down_cleanly_with_live_watches(agent_factory, repo):
+def test_agent_shuts_down_cleanly_with_live_watches(agent_factory, repo,
+                                                    tmp_path):
     """A watch thread must not block or crash shutdown."""
-    instance = agent_factory(["--allow-root", "/tmp"])
+    instance = agent_factory(["--allow-root", str(tmp_path)])
     instance.call("watch.head", {"path": repo.path})
     instance.close(timeout=15)
     assert instance.proc.poll() is not None, \

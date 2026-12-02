@@ -10,6 +10,7 @@
 
 #include <spdlog/spdlog.h>
 #include <spdlog/sinks/basic_file_sink.h>
+#include <spdlog/sinks/stdout_sinks.h>
 
 #include <cstring>
 #include <memory>
@@ -28,21 +29,51 @@ namespace impl_indexer = gitreview::indexer;
 // ============================================================================
 
 namespace {
+    // Where the core's own diagnostics go.
+    //
+    // NEVER stdout: a process that links this library may be using
+    // stdout as a protocol channel (scrutiny-agent does), and spdlog's
+    // built-in default logger writes there. So the default logger is
+    // replaced unconditionally, before anything can log:
+    //
+    //   * by default, warnings and errors to stderr;
+    //   * with GITREVIEWCORE_LOG=<path>, everything (debug) to that
+    //     file as well as the above. If the file cannot be opened the
+    //     stderr logger stays and says so.
+    //
+    // There is deliberately no fixed default path. This used to write a
+    // debug log -- including previews of language-server traffic, i.e.
+    // source text -- to /tmp/gitreviewcore.log on every start, and when
+    // that one shared name was not writable (another user's process had
+    // created it) it fell back to the stdout logger and corrupted the
+    // RPC stream.
     struct LogInitializer {
         LogInitializer() {
-            try {
-                // Set up file logging
-                auto file_sink = std::make_shared<spdlog::sinks::basic_file_sink_mt>(
-                    "/tmp/gitreviewcore.log", true);
-                auto logger = std::make_shared<spdlog::logger>("gitreview", file_sink);
-                logger->set_level(spdlog::level::debug);
-                logger->flush_on(spdlog::level::debug);
-                spdlog::set_default_logger(logger);
-                spdlog::info("[GitReviewCore] Logging initialized");
-            } catch (const std::exception& e) {
-                // Fall back to stderr
-                spdlog::set_level(spdlog::level::debug);
+            auto err_sink = std::make_shared<spdlog::sinks::stderr_sink_mt>();
+            err_sink->set_level(spdlog::level::warn);
+            std::vector<spdlog::sink_ptr> sinks{err_sink};
+            spdlog::level::level_enum level = spdlog::level::warn;
+            const char* path = std::getenv("GITREVIEWCORE_LOG");
+            std::string failure;
+            if (path != nullptr && *path != '\0') {
+                try {
+                    auto file_sink =
+                        std::make_shared<spdlog::sinks::basic_file_sink_mt>(path, true);
+                    file_sink->set_level(spdlog::level::debug);
+                    sinks.push_back(file_sink);
+                    level = spdlog::level::debug;
+                } catch (const std::exception& e) {
+                    failure = e.what();
+                }
             }
+            auto logger = std::make_shared<spdlog::logger>(
+                "gitreview", sinks.begin(), sinks.end());
+            logger->set_level(level);
+            logger->flush_on(spdlog::level::debug);
+            spdlog::set_default_logger(logger);
+            if (!failure.empty())
+                spdlog::warn("[GitReviewCore] GITREVIEWCORE_LOG not usable ({}); "
+                             "logging warnings to stderr only", failure);
         }
     };
     static LogInitializer logInit;
@@ -417,6 +448,15 @@ char* grc_lsp_client_workspace_info_json(GRCLSPClient* client) {
         out = impl->workspaceInfo().toJson().dump();
     }
     // grc_free_string uses delete[]; allocate to match.
+    char* result = new char[out.size() + 1];
+    std::memcpy(result, out.c_str(), out.size() + 1);
+    return result;
+}
+
+char* grc_prepare_workspace_json(const char* workspace_path, GRCLanguage language) {
+    const std::string ws = workspace_path != nullptr ? workspace_path : "";
+    const std::string out =
+        impl_lsp::prepareWorkspace(ws, toLanguage(language)).toJson().dump();
     char* result = new char[out.size() + 1];
     std::memcpy(result, out.c_str(), out.size() + 1);
     return result;
@@ -987,76 +1027,38 @@ const char* grc_language_id(GRCLanguage language) {
     }
 }
 
-// Helper to find an executable in common paths
-static std::string findExecutableC(const char* name) {
-    // Common paths to search
-    std::vector<std::string> searchPaths = {
-        "/usr/local/bin",
-        "/usr/bin",
-        "/opt/homebrew/bin",
-        std::string(std::getenv("HOME") ? std::getenv("HOME") : "") + "/.cargo/bin",
-        std::string(std::getenv("HOME") ? std::getenv("HOME") : "") + "/.local/bin",
-    };
-
-    // Also check PATH environment variable
-    if (const char* pathEnv = std::getenv("PATH")) {
-        std::string pathStr(pathEnv);
-        std::string::size_type start = 0;
-        std::string::size_type pos;
-        while ((pos = pathStr.find(':', start)) != std::string::npos) {
-            std::string dir = pathStr.substr(start, pos - start);
-            if (!dir.empty()) {
-                searchPaths.push_back(dir);
-            }
-            start = pos + 1;
-        }
-        if (start < pathStr.length()) {
-            searchPaths.push_back(pathStr.substr(start));
-        }
-    }
-
-    // Search for the executable
-    for (const auto& dir : searchPaths) {
-        std::string fullPath = dir + "/" + name;
-        if (access(fullPath.c_str(), X_OK) == 0) {
-            return fullPath;
-        }
-    }
-
-    // Fallback to just the name (rely on PATH)
-    return name;
+// The server for a language is defined in exactly one place,
+// LSPClient::getServerConfig. Everything that needs to know what would
+// be run -- the agent's raw LSP tunnel, meta.capabilities -- asks here,
+// so the two can no longer disagree about where a server is or what
+// arguments it takes.
+char* grc_language_server_path(GRCLanguage language) {
+    auto config = impl_lsp::LSPClient::getServerConfig(toLanguage(language));
+    if (!config) return nullptr;
+    return duplicateString(config->executable.c_str());
 }
 
-char* grc_language_server_path(GRCLanguage language) {
-    const char* name = nullptr;
+char* grc_language_server_args_json(GRCLanguage language) {
+    auto config = impl_lsp::LSPClient::getServerConfig(toLanguage(language));
+    nlohmann::json args = nlohmann::json::array();
+    if (config) args = config->arguments;
+    return duplicateString(args.dump().c_str());
+}
 
-    switch (language) {
-        case GRC_LANG_RUST:
-            name = "rust-analyzer";
-            break;
-        case GRC_LANG_PYTHON:
-            name = "pylsp";
-            break;
-        case GRC_LANG_GO:
-            name = "gopls";
-            break;
-        case GRC_LANG_TYPESCRIPT:
-        case GRC_LANG_JAVASCRIPT:
-            name = "typescript-language-server";
-            break;
-        case GRC_LANG_CPP:
-        case GRC_LANG_C:
-            name = "clangd";
-            break;
-        case GRC_LANG_SWIFT:
-            name = "sourcekit-lsp";
-            break;
-        default:
-            return nullptr;
+const char* grc_language_id_for_file(GRCLanguage language, const char* file_path) {
+    // One server, two languageIds: typescript-language-server parses a
+    // file as JSX only when told it is one, and reports every tag as a
+    // syntax error otherwise.
+    const std::string path = file_path != nullptr ? file_path : "";
+    auto endsWith = [&](const char* suffix) {
+        const size_t n = std::strlen(suffix);
+        return path.size() >= n && path.compare(path.size() - n, n, suffix) == 0;
+    };
+    if (language == GRC_LANG_TYPESCRIPT || language == GRC_LANG_JAVASCRIPT) {
+        if (endsWith(".tsx")) return "typescriptreact";
+        if (endsWith(".jsx")) return "javascriptreact";
     }
-
-    std::string path = findExecutableC(name);
-    return duplicateString(path.c_str());
+    return grc_language_id(language);
 }
 
 const char* grc_symbol_kind_name(GRCSymbolKind kind) {

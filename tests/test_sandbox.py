@@ -223,13 +223,16 @@ def test_sandbox_survives_repeated_denials(sandbox):
     assert instance.call("meta.debug", {"padBytes": 2})["pad"] == "xx"
 
 
-def test_git_methods_are_not_sandboxed_by_fs_roots(sandbox, repo):
-    """git.* operates on repos outside the fs roots by design.
+def test_git_methods_are_sandboxed_by_the_roots(sandbox, repo):
+    """git.* is confined to the roots like everything else.
 
-    Worth pinning explicitly: the fs sandbox governs `fs.*`, and the
-    protocol does not claim it covers `git.*`. If that ever changes,
-    this test is where the decision gets recorded.
+    This test used to pin the opposite ("git.* operates on repos outside
+    the fs roots by design") and said that a change of mind should be
+    recorded here. It changed on 2026-12-01: an operator who writes
+    `allow-root = src` reads that as "the agent reaches nothing else",
+    and the typed git, LSP, index and watch methods quietly did. The
+    full matrix is in test_hardening.py.
     """
     instance, _, _ = sandbox
-    result = instance.call("git.headSha", {"path": repo.path})
-    assert result["headSha"] == repo.head_sha
+    error = instance.call_expect_error("git.headSha", {"path": repo.path})
+    assert error.code == PERMISSION_DENIED

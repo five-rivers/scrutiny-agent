@@ -266,7 +266,7 @@ def test_shutdown_with_open_tunnels(agent_factory, language_server,
     """Tunnels must not block or crash agent shutdown."""
     language, _path = language_server()
     root = python_workspace.path if language == 2 else workspace.path
-    instance = agent_factory(["--allow-root", "/tmp"])
+    instance = agent_factory(["--allow-root", root])
     instance.tunnel_open(root, language, timeout=120)
     instance.close(timeout=20)
     assert instance.proc.poll() is not None, \
